@@ -1253,9 +1253,15 @@ fn visible_popup_lines(wrapped: &[String], max_lines: usize) -> Vec<String> {
         return vec![format!("... {} more lines", wrapped.len())];
     }
 
-    let mut visible: Vec<String> = wrapped.iter().take(max_lines - 1).cloned().collect();
-    let remaining = wrapped.len() - visible.len();
-    visible.push(format!("... {} more lines", remaining));
+    // Keep the first line (e.g. "Command failed (exit 1): git pull") and the
+    // tail: git prints the real error last, after progress output like fetch's
+    // ref updates, so hiding the end hides the cause.
+    let head = if max_lines >= 3 { 1 } else { 0 };
+    let tail = max_lines - 1 - head;
+    let hidden = wrapped.len() - head - tail;
+    let mut visible: Vec<String> = wrapped[..head].to_vec();
+    visible.push(format!("... {} more lines", hidden));
+    visible.extend_from_slice(&wrapped[wrapped.len() - tail..]);
     visible
 }
 

@@ -16,7 +16,7 @@ pub mod tag;
 pub mod worktree;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
 use anyhow::Result;
 
@@ -81,6 +81,11 @@ struct RepoPaths {
 pub struct GitCommands {
     repo_path: PathBuf,
     repo_name: String,
+    /// Serialises git commands that update remote-tracking refs (fetch, pull,
+    /// push). Two at once race on `refs/remotes/<remote>/<branch>` and the
+    /// loser fails with "cannot lock ref ... (unable to update local ref)",
+    /// e.g. a pull started while the background auto-fetch is still running.
+    remote_refs_lock: Mutex<()>,
 }
 
 impl GitCommands {
@@ -95,7 +100,16 @@ impl GitCommands {
         Ok(Self {
             repo_path: paths.worktree_path,
             repo_name,
+            remote_refs_lock: Mutex::new(()),
         })
+    }
+
+    /// Hold while running a git command that updates remote-tracking refs.
+    /// A poisoned lock guards no data, so it's safe to keep using.
+    fn lock_remote_refs(&self) -> MutexGuard<'_, ()> {
+        self.remote_refs_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn resolve_repo_paths(path: &Path) -> Result<RepoPaths> {

@@ -122,6 +122,7 @@ impl GitCommands {
     }
 
     pub fn fetch(&self, remote: &str) -> Result<()> {
+        let _remote_refs = self.lock_remote_refs();
         // --no-write-fetch-head: still updates remote-tracking refs, but avoids
         // racing a concurrent `git pull` on .git/FETCH_HEAD (can surface as a
         // spurious "divergent branches" / merge failure on the first p).
@@ -132,6 +133,7 @@ impl GitCommands {
     }
 
     pub fn fetch_all(&self) -> Result<()> {
+        let _remote_refs = self.lock_remote_refs();
         self.git()
             .args(&["fetch", "--all", "--no-write-fetch-head"])
             .run_expecting_success()?;
@@ -142,6 +144,7 @@ impl GitCommands {
     /// terminal/credential prompts so a missing SSH passphrase or stored
     /// credential can't hang the TUI.
     pub fn fetch_all_background(&self) -> Result<bool> {
+        let _remote_refs = self.lock_remote_refs();
         let result = self
             .git()
             .args(&["fetch", "--all", "--no-write-fetch-head"])
@@ -151,11 +154,13 @@ impl GitCommands {
     }
 
     pub fn pull(&self) -> Result<()> {
+        let _remote_refs = self.lock_remote_refs();
         self.git().args(&["pull"]).run_expecting_success()?;
         Ok(())
     }
 
     pub fn push(&self, force: bool) -> Result<()> {
+        let _remote_refs = self.lock_remote_refs();
         let mut cmd = self.git();
         cmd = cmd.arg("push");
         if force {
