@@ -218,7 +218,7 @@ impl Default for MergingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OsConfig {
-    /// Named editor preset (`helix`, `nvim`, `vim`, `vscode`, `zed`, …).
+    /// Named editor preset (`helix`, `nvim`, `nvim-remote`, `vim`, `vscode`, `zed`, …).
     /// Fills empty edit templates; ignored when templates are set explicitly.
     #[serde(rename = "editPreset")]
     pub edit_preset: String,
@@ -278,6 +278,8 @@ pub struct EditorLaunch {
     pub args: Vec<String>,
     /// Leave the alternate screen and wait for the process (hx/nvim/vim).
     pub suspend: bool,
+    /// Keep a remote command running when it closes the TUI terminal.
+    pub detach: bool,
 }
 
 impl EditorLaunch {
@@ -442,6 +444,11 @@ fn split_command(cmd: &str) -> Vec<String> {
     parts
 }
 
+// Equivalent to lazygit's openInTerminal: '[ -z "$NVIM" ]' (inverted).
+fn nvim_server_configured() -> bool {
+    std::env::var_os("NVIM").is_some_and(|v| !v.is_empty())
+}
+
 impl OsConfig {
     fn suspend_for_edit(&self, preset_suspend: bool) -> bool {
         self.edit_in_terminal.unwrap_or(preset_suspend)
@@ -493,6 +500,20 @@ impl OsConfig {
         line: Option<usize>,
         column: Option<usize>,
     ) -> anyhow::Result<EditorLaunch> {
+        if self.edit_preset == "nvim-remote" {
+            let template = if line.is_some() {
+                &self.edit_at_line
+            } else {
+                &self.edit
+            };
+            return self.plan_nvim_remote(
+                template,
+                filename,
+                line,
+                column,
+                nvim_server_configured(),
+            );
+        }
         let (template, suspend) = if line.is_some() {
             self.edit_at_line_template()
         } else {
@@ -503,8 +524,67 @@ impl OsConfig {
 
     /// Build a launch plan for opening a directory in the editor.
     pub fn plan_open_dir(&self, dir: &str) -> anyhow::Result<EditorLaunch> {
+        if self.edit_preset == "nvim-remote" {
+            return self.plan_nvim_remote(
+                &self.open_dir_in_editor,
+                dir,
+                None,
+                None,
+                nvim_server_configured(),
+            );
+        }
         let (template, suspend) = self.open_dir_template();
         Self::plan_from_template(&template, dir, None, None, suspend)
+    }
+
+    fn plan_nvim_remote(
+        &self,
+        template: &str,
+        path: &str,
+        line: Option<usize>,
+        column: Option<usize>,
+        remote: bool,
+    ) -> anyhow::Result<EditorLaunch> {
+        let suspend = self.edit_in_terminal.unwrap_or(!remote);
+        let script = if template.is_empty() {
+            if !remote {
+                let mut args = Vec::new();
+                if let Some(line) = line {
+                    args.push(format!("+{line}"));
+                }
+                args.extend(["--".into(), path.into()]);
+                return Ok(EditorLaunch {
+                    program: "nvim".into(),
+                    args,
+                    suspend,
+                    detach: false,
+                });
+            }
+            let mut script =
+                r#"nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote "$1""#
+                    .to_owned();
+            if let Some(line) = line {
+                script.push_str(&format!(
+                    r#" && nvim --server "$NVIM" --remote-send "{line}gg""#
+                ));
+            }
+            script
+        } else if template.trim_start().starts_with("[ ") {
+            // Support lazygit's conditional shell templates. Keep repository paths
+            // out of the script, even when they contain quotes or shell syntax.
+            let template = template
+                .replace(r#""{{filename}}""#, "{{filename}}")
+                .replace(r#""{{dir}}""#, "{{dir}}");
+            expand_placeholders(&template, r#""$1""#, line, column)
+        } else {
+            return Self::plan_from_template(template, path, line, column, suspend);
+        };
+        Ok(EditorLaunch {
+            program: "sh".into(),
+            args: vec!["-c".into(), script, "nvim-remote".into(), path.into()],
+            suspend,
+            detach: remote,
+        })
     }
 
     /// Build a launch plan for `os.open` (may be `hx`/`nvim` or a GUI opener).
@@ -546,6 +626,7 @@ impl OsConfig {
             program: parts[0].clone(),
             args: parts[1..].to_vec(),
             suspend,
+            detach: false,
         })
     }
 
@@ -628,4 +709,88 @@ pub struct CustomCommandPrompt {
     pub key: Option<String>,
     pub command: Option<String>,
     pub filter: Option<String>,
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn nvim_remote_without_server_runs_local_editor() {
+        let config = OsConfig::default();
+        for (line, expected) in [
+            (None, vec!["--", "a b"]),
+            (Some(42), vec!["+42", "--", "a b"]),
+        ] {
+            let launch = config
+                .plan_nvim_remote("", "a b", line, None, false)
+                .unwrap();
+            assert!(launch.suspend);
+            assert_eq!(launch.program, "nvim");
+            assert_eq!(launch.args, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvim_remote_sends_keys_and_preserves_arguments() {
+        let config = OsConfig::default();
+        let path = "/tmp/a b'$(echo bad)";
+        for (line, jump) in [
+            (None, ""),
+            (Some(42), "--server|my socket|--remote-send|42gg\n"),
+        ] {
+            let launch = config.plan_nvim_remote("", path, line, None, true).unwrap();
+            assert!(!launch.suspend);
+            assert!(launch.detach);
+            let mut args = launch.args;
+            args[1].insert_str(0, "nvim() { printf '%s|%s|%s|%s\\n' \"$@\"; }\n");
+            let output = std::process::Command::new(launch.program)
+                .env("NVIM", "my socket")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!(
+                    "--server|my socket|--remote-send|q\n--server|my socket|--remote|{path}\n{jump}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn nvim_remote_respects_explicit_editor_settings() {
+        let config = OsConfig {
+            edit_preset: "nvim-remote".into(),
+            edit: "code --reuse-window {{filename}}".into(),
+            edit_in_terminal: Some(false),
+            ..OsConfig::default()
+        };
+        let launch = config.plan_edit("file.rs", None, None).unwrap();
+        assert_eq!(launch.program, "code");
+        assert_eq!(launch.args, ["--reuse-window", "file.rs"]);
+        assert!(!launch.suspend);
+        assert!(!launch.detach);
+    }
+
+    #[test]
+    fn nvim_remote_accepts_lazygit_directory_template() {
+        let config: OsConfig = serde_yaml::from_str(r#"
+editPreset: nvim-remote
+openInTerminal: '[ -z "$NVIM" ]'
+openDirInEditor: '[ -z "$NVIM" ] && (nvim -- {{dir}}) || (nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote {{dir}})'
+"#).unwrap();
+        let launch = config.plan_open_dir("a b").unwrap();
+        assert_eq!(launch.program, "sh");
+        assert_eq!(launch.args[1].matches(r#""$1""#).count(), 2);
+        assert_eq!(launch.args[3], "a b");
+
+        let quoted = config.open_dir_in_editor.replace("{{dir}}", r#""{{dir}}""#);
+        let quoted_launch = config
+            .plan_nvim_remote(&quoted, "a b", None, None, true)
+            .unwrap();
+        assert_eq!(quoted_launch.args, launch.args);
+    }
 }

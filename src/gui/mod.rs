@@ -1255,9 +1255,19 @@ impl Gui {
             Ok(())
         } else {
             crate::os::cmd::log_command(&launch.display_cmd());
-            std::process::Command::new(&launch.program)
-                .args(&launch.args)
-                .spawn()?;
+            let mut command = std::process::Command::new(&launch.program);
+            // Sending q closes the terminal. Keep the remaining remote commands
+            // outside its foreground process group so they survive SIGHUP.
+            #[cfg(unix)]
+            if launch.detach {
+                use std::os::unix::process::CommandExt;
+                command
+                    .process_group(0)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            command.args(&launch.args).spawn()?;
             Ok(())
         }
     }

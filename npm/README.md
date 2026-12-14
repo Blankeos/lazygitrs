@@ -217,8 +217,15 @@ For `e` (edit back in nvim) — `~/.config/lazygitrs/config.yml`:
 
 ```yaml
 os:
-  editPreset: "nvim"
+  editPreset: "nvim-remote"
 ```
+
+When `$NVIM` is set, `e` sends `q` to close lazygitrs, opens the file or directory
+in the parent Neovim instance, and jumps to the selected line when available.
+This requires `sh` and the default `q` binding to quit lazygitrs.
+
+Outside Neovim, `e` suspends lazygitrs and runs `nvim` locally. Use
+`editPreset: "nvim"` to always start a separate editor.
 
 For `o` (open), leave the default — it uses the OS opener (Finder for folders on macOS).
 
